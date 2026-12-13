@@ -1,32 +1,47 @@
+from threading import Lock, Thread
+import time
+
+import cv2
 import numpy as np
-
-import cv2 as cv2
 from djitellopy import Tello
-
-from threading import Thread
 
 
 class HOGDrone(Tello):
     WINDOW_NAME = "HOGDrone"
+    VIDEO_TIMEOUT = 3  # seconds without a new frame until the video counts as lost
 
     def __init__(self, show_stream=False, frame_scale=1.5):
-        super().__init__()
         self.frame_scale = frame_scale
-        self.connect()
+        self.show_stream = show_stream
         self.boxes = []
         self.counter = 0
-
-        self.show_stream = show_stream
-        self.setup_drone_stream()
-
-        # Histograms of Oriented Gradients for Human Detection (HOG)
+        self.detection_thread = None
         self.detection_running = False
         self.follows_human = False
+        self.command_lock = Lock()
+
+        # Histograms of Oriented Gradients for Human Detection (HOG)
         self.hog = cv2.HOGDescriptor()
         self.hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
-        self.detection_thread = Thread(target=self.detect, daemon=True)
+
+        super().__init__()
+        self.connect()
+        self.setup_drone_stream()
 
         self.LOGGER.info("Battery of drone {}".format(self.get_battery()))
+
+    def send_control_command(self, command, timeout=Tello.RESPONSE_TIMEOUT):
+        """The drone does not say which command it answers, so only one thread may wait for an answer at a time."""
+        with self.command_lock:
+            return super().send_control_command(command, timeout)
+
+    def takeoff(self):
+        self.is_flying = True  # Set before the command, so that end() also lands if only the answer got lost
+        super().takeoff()
+
+    def land(self):
+        self.follows_human = False
+        super().land()
 
     def setup_drone_stream(self):
         """Setup the stream of the drone and waits for connection"""
@@ -44,24 +59,41 @@ class HOGDrone(Tello):
         Smaller scale values allow for detection of humans in different scales but also increased detection time.
         Scale increases number of bounding boxes and needs following Non-Maximum Suppression.
         """
+        if self.detection_running:
+            return
 
         self.LOGGER.info('Start human detection')
-        self.detection_running = True
-
         if not self.stream_on:
             self.setup_drone_stream()
 
+        self.detection_running = True
+        self.detection_thread = Thread(target=self.detect, daemon=True)
         self.detection_thread.start()
 
     def detect(self):
-        while self.detection_running and not self.background_frame_read.stopped:
-            frame = self.background_frame_read.frame
-            self.boxes = self.find_people(frame)
+        """Runs in its own thread until end_detection is called, the video is lost or something fails."""
+        last_frame, last_time = None, time.monotonic()
+        try:
+            while self.detection_running:
+                # When the video stops, djitellopy keeps returning the last frame
+                frame = self.background_frame_read.frame
+                if frame is last_frame:
+                    if time.monotonic() - last_time > self.VIDEO_TIMEOUT:
+                        self.LOGGER.error('Lost the video')
+                        break
+                    time.sleep(0.01)
+                    continue
 
-            if self.follows_human:
-                self.translate_detection(frame.shape[1])
+                last_frame, last_time = frame, time.monotonic()
+                self.boxes = self.find_people(frame)
 
-        self.end_detection()
+                if self.follows_human:
+                    self.translate_detection(frame.shape[1])
+        except Exception:
+            self.LOGGER.exception('Human detection failed')
+        finally:
+            self.detection_running = False
+            self.boxes = []
 
     def find_people(self, frame, win_stride=(8, 8), padding=(4, 4), scale=1.05, overlap_thresh=0.3):
         """Returns a box ((xA, yA), (xB, yB)) in pixels of the given RGB frame for every person found."""
@@ -76,10 +108,13 @@ class HOGDrone(Tello):
         return [((x, y), (x + w, y + h)) for x, y, w, h in boxes]
 
     def end_detection(self):
-        self.LOGGER.info('Stop human detection')
-        self.detection_thread.stop()
+        """Stops the detection and waits until its last turn is finished."""
+        self.follows_human = False
         self.detection_running = False
-        self.boxes = []
+        if self.detection_thread is not None:
+            self.LOGGER.info('Stop human detection')
+            self.detection_thread.join()
+            self.detection_thread = None
 
     @staticmethod
     def add_boxes(frame, boxes):
@@ -96,12 +131,12 @@ class HOGDrone(Tello):
     def follow_human(self):
         self.LOGGER.info('Start following human...')
 
-        if not self.detection_running:
-            self.start_detection()
+        self.start_detection()
 
         if not self.is_flying:
             self.takeoff()
 
+        self.counter = 0
         self.follows_human = True
 
     @staticmethod
@@ -124,7 +159,7 @@ class HOGDrone(Tello):
                 self.rotate_counter_clockwise(-angle)
             elif angle > 0:
                 self.rotate_clockwise(angle)
-        elif self.counter > 10:
+        elif self.counter > 10:  # Nobody there for a while, so look around
             self.rotate_clockwise(10)
         else:
             self.counter += 1
@@ -139,36 +174,48 @@ class HOGDrone(Tello):
         self.show_stream = True  # Now the window is setup and detection can display stream
 
     def end_display_stream(self):
-        self.LOGGER.info('Terminating stream window')
-        self.show_stream = False
-        cv2.destroyWindow(HOGDrone.WINDOW_NAME)
+        if self.show_stream:
+            self.LOGGER.info('Terminating stream window')
+            self.show_stream = False
+            cv2.destroyWindow(HOGDrone.WINDOW_NAME)
 
     def end(self):
+        """Lands the drone and cleans up. djitellopy calls this a second time when the object is deleted."""
         self.LOGGER.info('End drone …')
-        super().end()
         self.end_detection()
+        super().end()
+        if self.is_flying:
+            self.LOGGER.error('The drone has not confirmed the landing')
         self.end_display_stream()
+
+    def run(self):
+        """Shows the video and listens to the keys until ESC is pressed. Always lands at the end."""
+        try:
+            self.start_detection()
+            self.display_stream()
+
+            while True:
+                if self.is_flying and not self.detection_running:
+                    self.LOGGER.error('Landing because the detection has stopped')
+                    self.land()
+
+                # djitellopy delivers RGB, OpenCV shows BGR. This is a copy, so the detector never sees the boxes.
+                frame = cv2.cvtColor(self.background_frame_read.frame, cv2.COLOR_RGB2BGR)
+                cv2.imshow(HOGDrone.WINDOW_NAME, self.add_boxes(frame, self.boxes))
+
+                key = cv2.waitKey(1) & 0xff
+                if key == 27:  # ESC
+                    break
+                elif key == ord('l'):
+                    self.land()
+                elif key == ord('t'):
+                    self.start_detection()
+                    self.takeoff()
+                elif key == ord('f'):
+                    self.follow_human()
+        finally:
+            self.end()  # Also after an error or Ctrl+C
 
 
 if __name__ == '__main__':
-    drone = HOGDrone()
-    drone.start_detection()
-
-    drone.display_stream()
-    while True:
-        # djitellopy delivers RGB, OpenCV shows BGR. This also copies the frame, so the detector never sees the boxes.
-        frame = cv2.cvtColor(drone.background_frame_read.frame, cv2.COLOR_RGB2BGR)
-        frame = drone.add_boxes(frame, drone.boxes)
-        cv2.imshow(HOGDrone.WINDOW_NAME, frame)
-        cv2.waitKey(1)
-        key = cv2.waitKey(1) & 0xff
-        if key == 27:  # ESC
-            drone.end()
-            break
-        elif key == ord('l'):
-            drone.land()
-        elif key == ord('t'):
-            drone.takeoff()
-        elif key == ord('f'):
-            drone.follow_human()
-    drone.end_display_stream()
+    HOGDrone().run()
