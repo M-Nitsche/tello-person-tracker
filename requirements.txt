@@ -1,0 +1,3 @@
+djitellopy==2.5.0
+numpy
+opencv-python<5  # OpenCV 5 moved the HOG detector out of the main package
