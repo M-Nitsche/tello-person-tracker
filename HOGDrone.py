@@ -7,8 +7,6 @@ from threading import Thread
 
 
 class HOGDrone(Tello):
-    FRAME_WIDTH = 960
-    FRAME_HEIGHT = 720
     WINDOW_NAME = "HOGDrone"
 
     def __init__(self, show_stream=False, frame_scale=1.5):
@@ -55,37 +53,33 @@ class HOGDrone(Tello):
 
         self.detection_thread.start()
 
-    def detect(self, win_stride=(8, 8), padding=(4, 4), scale=1.05):
+    def detect(self):
         while self.detection_running and not self.background_frame_read.stopped:
-            frame_resized = cv2.resize(self.background_frame_read.frame, None, fx=self.frame_scale, fy=self.frame_scale)
-            frame_resized = cv2.cvtColor(frame_resized, cv2.COLOR_RGB2GRAY)  # Converting frame to greyscale
-
-            boxes, _ = self.hog.detectMultiScale(frame_resized, winStride=win_stride, padding=padding, scale=scale)
-            boxes = np.array([[(x, y), (x + w, y + h)] for (x, y, w, h) in boxes])
-            self.boxes = self.non_maximum_suppression(boxes)
+            frame = self.background_frame_read.frame
+            self.boxes = self.find_people(frame)
 
             if self.follows_human:
-                self.translate_detection()
+                self.translate_detection(frame.shape[1])
 
         self.end_detection()
+
+    def find_people(self, frame, win_stride=(8, 8), padding=(4, 4), scale=1.05, overlap_thresh=0.3):
+        """Returns a box ((xA, yA), (xB, yB)) in pixels of the given RGB frame for every person found."""
+        frame_resized = cv2.resize(frame, None, fx=self.frame_scale, fy=self.frame_scale)
+        frame_resized = cv2.cvtColor(frame_resized, cv2.COLOR_RGB2GRAY)  # Converting frame to greyscale
+
+        boxes, weights = self.hog.detectMultiScale(frame_resized, winStride=win_stride, padding=padding, scale=scale)
+        # Non-Maximum Suppression: keeps the best box where several overlap
+        picked = cv2.dnn.NMSBoxes(boxes, np.ravel(weights), 0, overlap_thresh)
+
+        boxes = [np.int32(boxes[i] / self.frame_scale).tolist() for i in picked]
+        return [((x, y), (x + w, y + h)) for x, y, w, h in boxes]
 
     def end_detection(self):
         self.LOGGER.info('Stop human detection')
         self.detection_thread.stop()
         self.detection_running = False
         self.boxes = []
-
-    @staticmethod
-    def rescale_boxes(boxes, scale):
-        """Rescales boxes ((xA, yA), (xB, yb)) by the given scaling factors.
-        Scaling factors is x-scale (width) and y-scale (height). """
-        ow = HOGDrone.FRAME_WIDTH / scale  # original width
-        oh = HOGDrone.FRAME_HEIGHT / scale  # … and height
-        w = HOGDrone.FRAME_WIDTH
-        h = HOGDrone.FRAME_HEIGHT
-
-        M = cv2.getAffineTransform(np.float32([[ow, 0], [ow, oh], [0, oh]]), np.float32([[w, 0], [w, h], [0, h]]))
-        return [cv2.transform(box, M) for box in boxes]
 
     @staticmethod
     def add_boxes(frame, boxes):
@@ -98,10 +92,6 @@ class HOGDrone(Tello):
             cv2.rectangle(frame, (xA, yA), (xB, yB), (255, 0, 0), 1)
 
         return frame
-
-    # Added in 2026: non_maximum_suppression() stood here, a function from
-    # https://pyimagesearch.com/2014/11/17/non-maximum-suppression-object-detection-python/
-    # It is left out because of its licence. Later versions use OpenCV instead.
 
     def follow_human(self):
         self.LOGGER.info('Start following human...')
@@ -125,11 +115,11 @@ class HOGDrone(Tello):
         # Suppose camera has 45° width
         return int(45 * (relative_x - 0.5))
 
-    def translate_detection(self):
+    def translate_detection(self, frame_width):
         """Translates bounding boxes into drone commands."""
         if len(self.boxes) > 0:
             self.counter = 0
-            angle = self.steering_angle(self.boxes, HOGDrone.FRAME_WIDTH * self.frame_scale)
+            angle = self.steering_angle(self.boxes, frame_width)
             if angle < 0:
                 self.rotate_counter_clockwise(-angle)
             elif angle > 0:
@@ -166,11 +156,9 @@ if __name__ == '__main__':
 
     drone.display_stream()
     while True:
-        frame = drone.background_frame_read.frame
-        if drone.show_stream:
-            # boxes_scaled = self.rescale_boxes(self.boxes, frame_scale)
-            #  print(boxes_scaled)
-            frame = drone.add_boxes(frame, drone.boxes)
+        # djitellopy delivers RGB, OpenCV shows BGR. This also copies the frame, so the detector never sees the boxes.
+        frame = cv2.cvtColor(drone.background_frame_read.frame, cv2.COLOR_RGB2BGR)
+        frame = drone.add_boxes(frame, drone.boxes)
         cv2.imshow(HOGDrone.WINDOW_NAME, frame)
         cv2.waitKey(1)
         key = cv2.waitKey(1) & 0xff
