@@ -63,7 +63,6 @@ class HOGDrone(Tello):
             boxes, _ = self.hog.detectMultiScale(frame_resized, winStride=win_stride, padding=padding, scale=scale)
             boxes = np.array([[(x, y), (x + w, y + h)] for (x, y, w, h) in boxes])
             self.boxes = self.non_maximum_suppression(boxes)
-            print(self.boxes)
 
             if self.follows_human:
                 self.translate_detection()
@@ -115,25 +114,26 @@ class HOGDrone(Tello):
 
         self.follows_human = True
 
+    @staticmethod
+    def steering_angle(boxes, frame_width):
+        """Returns how many degrees to turn towards the largest box, or 0 if it is already in the middle.
+        Positive is clockwise. Expects boxes as point coordinates."""
+        (x1, _), (x2, _) = max(boxes, key=lambda box: (box[1][0] - box[0][0]) * (box[1][1] - box[0][1]))
+        relative_x = (x1 + x2) / 2 / frame_width
+        if 0.45 <= relative_x <= 0.55:
+            return 0
+        # Suppose camera has 45° width
+        return int(45 * (relative_x - 0.5))
+
     def translate_detection(self):
         """Translates bounding boxes into drone commands."""
         if len(self.boxes) > 0:
             self.counter = 0
-            main_box_idx = np.argmax([(xA-xB) * (yA-yB) for ((xA, yA), (xB, yB)) in self.boxes])
-            main_box = self.boxes[main_box_idx]
-
-            x1 = main_box[0, 0]
-            y1 = main_box[0, 1]
-            x2 = main_box[1, 0]
-            y2 = main_box[1, 1]
-            center_x = np.abs(x1 - x2)
-            relative_x = center_x / HOGDrone.FRAME_WIDTH / self.frame_scale
-            print(relative_x)
-            if relative_x < 0.45:
-                # Suppose camera has 45° width
-                self.rotate_counter_clockwise(int(45 * (0.5 - relative_x)))
-            elif relative_x > 0.55:
-                self.rotate_clockwise(int(45 * (np.abs(0.5-relative_x))))
+            angle = self.steering_angle(self.boxes, HOGDrone.FRAME_WIDTH * self.frame_scale)
+            if angle < 0:
+                self.rotate_counter_clockwise(-angle)
+            elif angle > 0:
+                self.rotate_clockwise(angle)
         elif self.counter > 10:
             self.rotate_clockwise(10)
         else:
